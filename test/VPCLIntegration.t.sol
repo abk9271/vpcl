@@ -20,6 +20,8 @@ import {IPositionManager} from "@uniswap/v4-periphery/src/interfaces/IPositionMa
 import {IPositionDescriptor} from "@uniswap/v4-periphery/src/interfaces/IPositionDescriptor.sol";
 import {IAllowanceTransfer} from "permit2/src/interfaces/IAllowanceTransfer.sol";
 
+import {ModifyLiquidityParams} from "@uniswap/v4-core/src/types/PoolOperation.sol";
+
 interface IERC721Min {
     function approve(address to, uint256 tokenId) external;
     function ownerOf(uint256 tokenId) external view returns (address);
@@ -206,4 +208,102 @@ contract VPCLIntegrationTest is PosmTestSetup {
         assertEq(lpm.getPositionLiquidity(tokenId), 0);
         assertGt(IERC20(Currency.unwrap(currency0)).balanceOf(PROVIDER), bal0Before);
     }
+
+    function _params(int24 lo, int24 hi, int256 delta, bytes32 salt)
+        internal
+        pure
+        returns (ModifyLiquidityParams memory)
+    {
+        return ModifyLiquidityParams({tickLower: lo, tickUpper: hi, liquidityDelta: delta, salt: salt});
+    }
+
+    // Opens a legitimate "increase by INITIAL_LIQ" context, as the manager would.
+    function _openIncreaseContext() internal {
+        vm.prank(address(vpclManager));
+        vpclHook.beginExecution(
+            policyId, PoolId.unwrap(key.toId()), LOWER, UPPER, bytes32(tokenId), int256(INITIAL_LIQ), 1
+        );
+    }
+
+    // Only the PoolManager may call the callbacks; only the VPCL manager may open contexts.
+    function test_hookCallerRestrictions() public {
+        _mintRegisteredPosition();
+
+        vm.expectRevert(VPCLHook.NotVPCLManager.selector);
+        vpclHook.beginExecution(
+            policyId, PoolId.unwrap(key.toId()), LOWER, UPPER, bytes32(tokenId), int256(INITIAL_LIQ), 1
+        );
+
+        _openIncreaseContext();
+        vm.expectRevert(VPCLHook.NotPoolManager.selector);
+        vpclHook.beforeAddLiquidity(
+            address(lpm), key, _params(LOWER, UPPER, int256(INITIAL_LIQ), bytes32(tokenId)), ""
+        );
+    }
+
+    // Any single wrong field in the callback must be rejected, and must leave the context intact.
+    function test_hookRejectsAnyMismatch() public {
+        _mintRegisteredPosition();
+        _openIncreaseContext();
+
+        // wrong callback sender (not the PositionManager)
+        vm.expectRevert(VPCLHook.OperationMismatch.selector);
+        vm.prank(address(manager));
+        vpclHook.beforeAddLiquidity(
+            address(0xBAD), key, _params(LOWER, UPPER, int256(INITIAL_LIQ), bytes32(tokenId)), ""
+        );
+
+        // wrong salt (a different NFT)
+        vm.expectRevert(VPCLHook.OperationMismatch.selector);
+        vm.prank(address(manager));
+        vpclHook.beforeAddLiquidity(
+            address(lpm), key, _params(LOWER, UPPER, int256(INITIAL_LIQ), bytes32(tokenId + 1)), ""
+        );
+
+        // wrong tick range
+        vm.expectRevert(VPCLHook.OperationMismatch.selector);
+        vm.prank(address(manager));
+        vpclHook.beforeAddLiquidity(
+            address(lpm), key, _params(-60, UPPER, int256(INITIAL_LIQ), bytes32(tokenId)), ""
+        );
+
+        // wrong liquidity delta
+        vm.expectRevert(VPCLHook.OperationMismatch.selector);
+        vm.prank(address(manager));
+        vpclHook.beforeAddLiquidity(
+            address(lpm), key, _params(LOWER, UPPER, int256(INITIAL_LIQ) + 1, bytes32(tokenId)), ""
+        );
+
+        // wrong direction: an add context must not accept a remove callback
+        vm.expectRevert(VPCLHook.OperationMismatch.selector);
+        vm.prank(address(manager));
+        vpclHook.beforeRemoveLiquidity(
+            address(lpm), key, _params(LOWER, UPPER, int256(INITIAL_LIQ), bytes32(tokenId)), ""
+        );
+    }
+
+    // A correct callback consumes the context once; a replay must fail.
+    function test_contextCannotBeConsumedTwice() public {
+        _mintRegisteredPosition();
+        _openIncreaseContext();
+        ModifyLiquidityParams memory p = _params(LOWER, UPPER, int256(INITIAL_LIQ), bytes32(tokenId));
+
+        vm.prank(address(manager));
+        bytes4 sel = vpclHook.beforeAddLiquidity(address(lpm), key, p, "");
+        assertEq(sel, IHooks.beforeAddLiquidity.selector);
+
+        vm.expectRevert(VPCLHook.NoActiveContext.selector);
+        vm.prank(address(manager));
+        vpclHook.beforeAddLiquidity(address(lpm), key, p, "");
+    }
+
+    // If the expected callback never happened, the manager cannot close the context.
+    function test_endExecutionRevertsIfCallbackDidNotHappen() public {
+        _mintRegisteredPosition();
+        _openIncreaseContext();
+        vm.expectRevert(VPCLHook.ContextNotConsumed.selector);
+        vm.prank(address(vpclManager));
+        vpclHook.endExecution();
+    }
+
 }
