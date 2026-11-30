@@ -142,4 +142,68 @@ contract VPCLIntegrationTest is PosmTestSetup {
         assertEq(registry.getPolicy(policyId).nonce, 1);
         assertFalse(vpclHook.activeContext().active); // context closed
     }
+
+    function _registerAndFund() internal {
+        _mintRegisteredPosition();
+        vm.startPrank(PROVIDER);
+        IERC721Min(address(lpm)).approve(address(vpclManager), tokenId);
+        vpclManager.registerPosition(policyId, tokenId);
+        vpclManager.fundPosition(policyId, 1 ether, 1 ether);
+        vm.stopPrank();
+    }
+
+        // The curator can also decrease; proceeds go to the provider, not the curator.
+    function test_curatorDecreaseSendsProceedsToProvider() public {
+        _registerAndFund();
+        uint256 bal0Before = IERC20(Currency.unwrap(currency0)).balanceOf(PROVIDER);
+        uint128 liqBefore = lpm.getPositionLiquidity(tokenId);
+
+        vm.prank(CURATOR);
+        vpclManager.executeLiquidityChange(
+            policyId, -int256(INITIAL_LIQ / 2), 0, 0, block.timestamp + 1 hours
+        );
+
+        assertEq(lpm.getPositionLiquidity(tokenId), liqBefore - uint128(INITIAL_LIQ / 2));
+        assertGt(IERC20(Currency.unwrap(currency0)).balanceOf(PROVIDER), bal0Before);
+    }
+
+    // Anyone other than the policy's curator is rejected.
+    function test_nonCuratorCannotExecute() public {
+        _registerAndFund();
+        vm.expectRevert(VPCLManager.NotCurator.selector);
+        vm.prank(address(0xBAD));
+        vpclManager.executeLiquidityChange(
+            policyId, int256(INITIAL_LIQ), type(uint128).max, type(uint128).max, block.timestamp + 1 hours
+        );
+    }
+
+    // The policy's liquidity cap (10e18) cannot be exceeded: 1e18 existing + 10e18 > 10e18.
+    function test_cannotExceedLiquidityCap() public {
+        _registerAndFund();
+        vm.expectRevert(VPCLManager.LiquidityLimitExceeded.selector);
+        vm.prank(CURATOR);
+        vpclManager.executeLiquidityChange(
+            policyId, int256(10e18), type(uint128).max, type(uint128).max, block.timestamp + 1 hours
+        );
+    }
+
+    // Revoked policy blocks the curator, but the owner can still fully exit.
+    function test_ownerCanExitAfterRevocation() public {
+        _registerAndFund();
+        vm.prank(PROVIDER);
+        vpclManager.revokePolicy(policyId);
+
+        vm.expectRevert(VPCLManager.PolicyInactive.selector);
+        vm.prank(CURATOR);
+        vpclManager.executeLiquidityChange(
+            policyId, -int256(INITIAL_LIQ / 2), 0, 0, block.timestamp + 1 hours
+        );
+
+        uint256 bal0Before = IERC20(Currency.unwrap(currency0)).balanceOf(PROVIDER);
+        vm.prank(PROVIDER);
+        vpclManager.ownerExit(policyId, 0, 0, block.timestamp + 1 hours);
+
+        assertEq(lpm.getPositionLiquidity(tokenId), 0);
+        assertGt(IERC20(Currency.unwrap(currency0)).balanceOf(PROVIDER), bal0Before);
+    }
 }
