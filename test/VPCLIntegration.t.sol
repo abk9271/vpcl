@@ -1,0 +1,145 @@
+// SPDX-License-Identifier: MIT
+pragma solidity 0.8.26;
+
+import {PosmTestSetup} from "@uniswap/v4-periphery/test/shared/PosmTestSetup.sol";
+import {PositionConfig} from "@uniswap/v4-periphery/test/shared/PositionConfig.sol";
+import {Hooks} from "@uniswap/v4-core/src/libraries/Hooks.sol";
+import {IHooks} from "@uniswap/v4-core/src/interfaces/IHooks.sol";
+import {PoolKey} from "@uniswap/v4-core/src/types/PoolKey.sol";
+import {PoolId, PoolIdLibrary} from "@uniswap/v4-core/src/types/PoolId.sol";
+import {Currency} from "@uniswap/v4-core/src/types/Currency.sol";
+import {IERC20} from "forge-std/interfaces/IERC20.sol";
+
+import {PolicyRegistry} from "../src/PolicyRegistry.sol";
+import {VPCLManager} from "../src/VPCLManager.sol";
+import {VPCLHook} from "../src/VPCLHook.sol";
+import {IVPCLExecutionGate} from "../src/interfaces/IVPCLExecutionGate.sol";
+
+import {PositionManager} from "@uniswap/v4-periphery/src/PositionManager.sol";
+import {IPositionManager} from "@uniswap/v4-periphery/src/interfaces/IPositionManager.sol";
+import {IPositionDescriptor} from "@uniswap/v4-periphery/src/interfaces/IPositionDescriptor.sol";
+import {IAllowanceTransfer} from "permit2/src/interfaces/IAllowanceTransfer.sol";
+
+interface IERC721Min {
+    function approve(address to, uint256 tokenId) external;
+    function ownerOf(uint256 tokenId) external view returns (address);
+}
+
+contract VPCLIntegrationTest is PosmTestSetup {
+    using PoolIdLibrary for PoolKey;
+
+    address constant PROVIDER = address(0xA11CE);
+    address constant CURATOR = address(0xB0B);
+    int24 constant LOWER = -120; // multiples of tickSpacing (60)
+    int24 constant UPPER = 120;
+    uint256 constant INITIAL_LIQ = 1e18;
+
+    PolicyRegistry registry;
+    VPCLManager vpclManager;
+    VPCLHook vpclHook;
+    PositionConfig config;
+    uint256 policyId;
+    uint256 tokenId;
+
+    function setUp() public {
+        // 1. Real Uniswap v4 PoolManager, two tokens, real PositionManager + Permit2
+        deployFreshManagerAndRouters();
+        deployMintAndApprove2Currencies();
+        // Deploy Permit2, WETH and PositionManager directly (avoids Uniswap's artifact-based helper)
+        permit2 = IAllowanceTransfer(deployPermit2());
+        _WETH9 = deployWETH();
+        lpm = IPositionManager(
+            address(
+                new PositionManager(
+                    manager, permit2, 100_000, IPositionDescriptor(address(0)), _WETH9
+                )
+            )
+        );
+        approvePosm();
+
+        // 2. VPCL contracts, wired in the README order
+        registry = new PolicyRegistry();
+        vpclManager = new VPCLManager(registry, address(lpm));
+        registry.setManager(address(vpclManager));
+
+        // 3. Hook placed at an address whose low 14 bits are exactly 0x0A00
+        address vpclHookAddr = address(
+            uint160(Hooks.BEFORE_ADD_LIQUIDITY_FLAG | Hooks.BEFORE_REMOVE_LIQUIDITY_FLAG)
+                ^ (uint160(0x4444) << 144)
+        );
+        deployCodeTo(
+            "VPCLHook.sol:VPCLHook",
+            abi.encode(address(manager), address(registry), address(vpclManager), address(lpm)),
+            vpclHookAddr
+        );
+        vpclHook = VPCLHook(vpclHookAddr);
+        vpclManager.setHook(IVPCLExecutionGate(vpclHookAddr));
+
+        // 4. Pool whose key points at our hook
+        key = PoolKey({
+            currency0: currency0,
+            currency1: currency1,
+            fee: 3000,
+            tickSpacing: 60,
+            hooks: IHooks(vpclHookAddr)
+        });
+        manager.initialize(key, SQRT_PRICE_1_1);
+        config = PositionConfig({poolKey: key, tickLower: LOWER, tickUpper: UPPER});
+
+        // 5. Provider gets tokens and lets the manager pull them
+        IERC20(Currency.unwrap(currency0)).transfer(PROVIDER, 1_000 ether);
+        IERC20(Currency.unwrap(currency1)).transfer(PROVIDER, 1_000 ether);
+        vm.startPrank(PROVIDER);
+        IERC20(Currency.unwrap(currency0)).approve(address(vpclManager), type(uint256).max);
+        IERC20(Currency.unwrap(currency1)).approve(address(vpclManager), type(uint256).max);
+
+        // 6. Provider creates the policy
+        policyId = vpclManager.createPolicy(
+            CURATOR, PoolId.unwrap(key.toId()), -600, 600, 10e18, 5, uint64(block.timestamp + 1 days)
+        );
+        vm.stopPrank();
+    }
+
+    /// TEST-ONLY workaround: act as the manager to open a hook context for the first mint.
+    function _mintRegisteredPosition() internal {
+        tokenId = lpm.nextTokenId();
+        vm.prank(address(vpclManager));
+        vpclHook.beginExecution(
+            policyId, PoolId.unwrap(key.toId()), LOWER, UPPER, bytes32(tokenId), int256(INITIAL_LIQ), 1
+        );
+        mint(config, INITIAL_LIQ, PROVIDER, ZERO_BYTES);
+        vm.prank(address(vpclManager));
+        vpclHook.endExecution();
+    }
+
+    // Test 1: documents the design gap. A plain mint into the hooked pool is rejected.
+    function test_directMintIsBlockedByHook() public {
+        vm.expectRevert();
+        mint(config, INITIAL_LIQ, PROVIDER, ZERO_BYTES);
+    }
+
+    // Test 2: the core assumption. A real PositionManager increase reaches the hook
+    // (sender == PositionManager, salt == tokenId) and the whole flow settles.
+    function test_curatorIncreaseReachesHookAndSettles() public {
+        _mintRegisteredPosition();
+        assertEq(IERC721Min(address(lpm)).ownerOf(tokenId), PROVIDER);
+
+        vm.startPrank(PROVIDER);
+        IERC721Min(address(lpm)).approve(address(vpclManager), tokenId);
+        vpclManager.registerPosition(policyId, tokenId);
+        vpclManager.fundPosition(policyId, 1 ether, 1 ether);
+        vm.stopPrank();
+
+        uint128 liqBefore = lpm.getPositionLiquidity(tokenId);
+
+        vm.prank(CURATOR);
+        vpclManager.executeLiquidityChange(
+            policyId, int256(INITIAL_LIQ), type(uint128).max, type(uint128).max, block.timestamp + 1 hours
+        );
+
+        assertEq(lpm.getPositionLiquidity(tokenId), liqBefore + uint128(INITIAL_LIQ));
+        assertEq(registry.getPolicy(policyId).operationsUsed, 1);
+        assertEq(registry.getPolicy(policyId).nonce, 1);
+        assertFalse(vpclHook.activeContext().active); // context closed
+    }
+}
