@@ -25,6 +25,7 @@ import {ModifyLiquidityParams} from "@uniswap/v4-core/src/types/PoolOperation.so
 interface IERC721Min {
     function approve(address to, uint256 tokenId) external;
     function ownerOf(uint256 tokenId) external view returns (address);
+    function transferFrom(address from, address to, uint256 tokenId) external;
 }
 
 contract VPCLIntegrationTest is PosmTestSetup {
@@ -306,4 +307,72 @@ contract VPCLIntegrationTest is PosmTestSetup {
         vpclHook.endExecution();
     }
 
+        // After expiry the curator is blocked (Policy.expiresAt = now + 1 day).
+    function test_expiredPolicyBlocksCurator() public {
+        _registerAndFund();
+        vm.warp(block.timestamp + 2 days);
+        vm.expectRevert(VPCLManager.PolicyInactive.selector);
+        vm.prank(CURATOR);
+        vpclManager.executeLiquidityChange(
+            policyId, int256(INITIAL_LIQ), type(uint128).max, type(uint128).max, block.timestamp + 1 hours
+        );
+    }
+
+    // ...but the owner can still withdraw everything after expiry.
+    function test_ownerCanExitAfterExpiry() public {
+        _registerAndFund();
+        vm.warp(block.timestamp + 2 days);
+        uint256 bal0Before = IERC20(Currency.unwrap(currency0)).balanceOf(PROVIDER);
+
+        vm.prank(PROVIDER);
+        vpclManager.ownerExit(policyId, 0, 0, block.timestamp + 1 hours);
+
+        assertEq(lpm.getPositionLiquidity(tokenId), 0);
+        assertGt(IERC20(Currency.unwrap(currency0)).balanceOf(PROVIDER), bal0Before);
+    }
+
+    // Exit rights follow the NFT. After a transfer: the old provider is rejected, the new owner
+    // (with a fresh approval) exits and receives the proceeds, the policy ends, the curator is dead.
+    function test_exitAfterNftTransferPaysNewOwnerAndRevokesPolicy() public {
+        _registerAndFund();
+        address newOwner = address(0xC0FFEE);
+
+        vm.prank(PROVIDER);
+        IERC721Min(address(lpm)).transferFrom(PROVIDER, newOwner, tokenId);
+
+        vm.expectRevert(VPCLManager.PositionOwnerMismatch.selector);
+        vm.prank(PROVIDER);
+        vpclManager.ownerExit(policyId, 0, 0, block.timestamp + 1 hours);
+
+        uint256 newOwnerBefore = IERC20(Currency.unwrap(currency0)).balanceOf(newOwner);
+        vm.startPrank(newOwner);
+        IERC721Min(address(lpm)).approve(address(vpclManager), tokenId);
+        vpclManager.ownerExit(policyId, 0, 0, block.timestamp + 1 hours);
+        vm.stopPrank();
+
+        assertEq(lpm.getPositionLiquidity(tokenId), 0);
+        assertGt(IERC20(Currency.unwrap(currency0)).balanceOf(newOwner), newOwnerBefore);
+        assertFalse(registry.isPolicyActive(policyId));
+
+        vm.expectRevert(VPCLManager.PolicyInactive.selector);
+        vm.prank(CURATOR);
+        vpclManager.executeLiquidityChange(
+            policyId, int256(INITIAL_LIQ), type(uint128).max, type(uint128).max, block.timestamp + 1 hours
+        );
+    }
+
+    // After an increase, the funds the manager did not spend go back to the provider.
+    function test_unspentFundsAreRefundedToProvider() public {
+        _registerAndFund(); // provider funded 1 ether of each token into the manager
+        uint256 provBefore0 = IERC20(Currency.unwrap(currency0)).balanceOf(PROVIDER);
+
+        vm.prank(CURATOR);
+        vpclManager.executeLiquidityChange(
+            policyId, int256(INITIAL_LIQ), type(uint128).max, type(uint128).max, block.timestamp + 1 hours
+        );
+
+        assertEq(IERC20(Currency.unwrap(currency0)).balanceOf(address(vpclManager)), 0);
+        assertEq(IERC20(Currency.unwrap(currency1)).balanceOf(address(vpclManager)), 0);
+        assertGt(IERC20(Currency.unwrap(currency0)).balanceOf(PROVIDER), provBefore0);
+    }
 }
