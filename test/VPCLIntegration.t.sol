@@ -810,4 +810,171 @@ contract VPCLIntegrationTest is PosmTestSetup {
             assertEq(uint256(lpm.getPositionLiquidity(tokenId)), 0);
         }
     }
+
+    function _mintViaManager() internal returns (uint256 id) {
+        vm.prank(PROVIDER);
+        id = vpclManager.mintAndRegister(
+            policyId,
+            key,
+            LOWER,
+            UPPER,
+            uint128(INITIAL_LIQ),
+            1 ether,
+            1 ether,
+            block.timestamp + 1 hours
+        );
+        tokenId = id;
+    }
+
+    // The whole product flow with NO test-only workaround.
+    function test_fullFlowWithoutWorkaround() public {
+        address t0 = Currency.unwrap(currency0);
+        uint256 id = _mintViaManager();
+
+        assertEq(IERC721Min(address(lpm)).ownerOf(id), PROVIDER);
+        assertEq(uint256(lpm.getPositionLiquidity(id)), INITIAL_LIQ);
+        assertEq(vpclManager.getRegisteredPosition(policyId).tokenId, id);
+        assertEq(IERC20(t0).balanceOf(address(vpclManager)), 0); // leftovers refunded
+        assertFalse(vpclHook.activeContext().active);
+
+        vm.startPrank(PROVIDER);
+        IERC721Min(address(lpm)).approve(address(vpclManager), id);
+        vpclManager.fundPosition(policyId, 1 ether, 1 ether);
+        vm.stopPrank();
+
+        vm.prank(CURATOR);
+        vpclManager.executeLiquidityChange(
+            policyId,
+            int256(INITIAL_LIQ),
+            type(uint128).max,
+            type(uint128).max,
+            block.timestamp + 1 hours
+        );
+        assertEq(uint256(lpm.getPositionLiquidity(id)), 2 * INITIAL_LIQ);
+
+        vm.prank(PROVIDER);
+        vpclManager.ownerExit(policyId, 0, 0, block.timestamp + 1 hours);
+        assertEq(uint256(lpm.getPositionLiquidity(id)), 0);
+    }
+
+    function test_mintAndRegisterRejectsNonProvider() public {
+        vm.expectRevert(VPCLManager.NotPolicyProvider.selector);
+        vm.prank(address(0xBAD));
+        vpclManager.mintAndRegister(
+            policyId,
+            key,
+            LOWER,
+            UPPER,
+            uint128(INITIAL_LIQ),
+            1 ether,
+            1 ether,
+            block.timestamp + 1 hours
+        );
+    }
+
+    function test_mintAndRegisterRejectsSecondMint() public {
+        _mintViaManager();
+        vm.expectRevert(VPCLManager.AlreadyRegistered.selector);
+        vm.prank(PROVIDER);
+        vpclManager.mintAndRegister(
+            policyId,
+            key,
+            LOWER,
+            UPPER,
+            uint128(INITIAL_LIQ),
+            1 ether,
+            1 ether,
+            block.timestamp + 1 hours
+        );
+    }
+
+    function test_mintAndRegisterRejectsWrongPoolOrHook() public {
+        PoolKey memory k2 = key;
+        k2.fee = 500; // different pool id
+        vm.expectRevert(VPCLManager.PositionPolicyMismatch.selector);
+        vm.prank(PROVIDER);
+        vpclManager.mintAndRegister(
+            policyId,
+            k2,
+            LOWER,
+            UPPER,
+            uint128(INITIAL_LIQ),
+            1 ether,
+            1 ether,
+            block.timestamp + 1 hours
+        );
+
+        PoolKey memory k3 = key;
+        k3.hooks = IHooks(address(0)); // not our hook
+        vm.expectRevert(VPCLManager.PositionPolicyMismatch.selector);
+        vm.prank(PROVIDER);
+        vpclManager.mintAndRegister(
+            policyId,
+            k3,
+            LOWER,
+            UPPER,
+            uint128(INITIAL_LIQ),
+            1 ether,
+            1 ether,
+            block.timestamp + 1 hours
+        );
+    }
+
+    function test_mintAndRegisterRejectsBadTicksAndLiquidity() public {
+        vm.expectRevert(VPCLManager.PositionPolicyMismatch.selector);
+        vm.prank(PROVIDER);
+        vpclManager.mintAndRegister(
+            policyId,
+            key,
+            -1200,
+            1200,
+            uint128(INITIAL_LIQ),
+            1 ether,
+            1 ether,
+            block.timestamp + 1 hours
+        ); // outside policy range -600..600
+
+        vm.expectRevert(VPCLManager.InvalidLiquidityDelta.selector);
+        vm.prank(PROVIDER);
+        vpclManager.mintAndRegister(
+            policyId, key, LOWER, UPPER, 0, 1 ether, 1 ether, block.timestamp + 1 hours
+        );
+
+        vm.expectRevert(VPCLManager.LiquidityLimitExceeded.selector);
+        vm.prank(PROVIDER);
+        vpclManager.mintAndRegister(
+            policyId, key, LOWER, UPPER, uint128(11e18), 1 ether, 1 ether, block.timestamp + 1 hours
+        ); // cap is 10e18
+    }
+
+    function test_mintAndRegisterRejectsInactivePolicy() public {
+        vm.prank(PROVIDER);
+        vpclManager.revokePolicy(policyId);
+        vm.expectRevert(VPCLManager.PolicyInactive.selector);
+        vm.prank(PROVIDER);
+        vpclManager.mintAndRegister(
+            policyId,
+            key,
+            LOWER,
+            UPPER,
+            uint128(INITIAL_LIQ),
+            1 ether,
+            1 ether,
+            block.timestamp + 1 hours
+        );
+    }
+
+    // If Uniswap's slippage check fails mid-mint, nothing is registered and no tokens are lost.
+    function test_mintAndRegisterFailureRollsBack() public {
+        address t0 = Currency.unwrap(currency0);
+        uint256 bal0 = IERC20(t0).balanceOf(PROVIDER);
+        vm.expectRevert();
+        vm.prank(PROVIDER);
+        vpclManager.mintAndRegister(
+            policyId, key, LOWER, UPPER, uint128(INITIAL_LIQ), 1, 1, block.timestamp + 1 hours
+        );
+        assertFalse(vpclManager.hasRegisteredPosition());
+        assertEq(IERC20(t0).balanceOf(PROVIDER), bal0);
+        assertFalse(vpclHook.activeContext().active);
+    }
 }

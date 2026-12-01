@@ -446,4 +446,114 @@ contract VPCLManager {
             token.call(abi.encodeCall(IERC20VPCL.transfer, (recipient, amount)));
         if (!ok || (data.length != 0 && !abi.decode(data, (bool)))) revert TokenTransferFailed();
     }
+
+    /// @notice Provider creates the first position inside the hooked pool and registers it atomically.
+    /// @dev The hook rejects any liquidity change without a manager-opened context, so minting must go
+    ///      through the manager. The provider must approve this manager for the new tokenId afterwards.
+    function mintAndRegister(
+        uint256 policyId,
+        PoolKey memory key,
+        int24 tickLower,
+        int24 tickUpper,
+        uint128 liquidity,
+        uint128 amount0Max,
+        uint128 amount1Max,
+        uint256 deadline
+    ) external hookConfigured nonReentrant returns (uint256 tokenId) {
+        if (deadline < block.timestamp) revert DeadlineExpired();
+        (PolicyRegistry.Policy memory policy, bytes32 poolId) =
+            _validateMint(policyId, key, tickLower, tickUpper, liquidity);
+        _fundForMint(key, amount0Max, amount1Max);
+        tokenId = positionManager.nextTokenId();
+        hook.beginExecution(
+            policyId,
+            poolId,
+            tickLower,
+            tickUpper,
+            bytes32(tokenId),
+            int256(uint256(liquidity)),
+            policy.nonce + 1
+        );
+        _runMint(key, tickLower, tickUpper, liquidity, amount0Max, amount1Max, deadline);
+        hook.endExecution();
+        if (IERC721PositionApproval(address(positionManager)).ownerOf(tokenId) != msg.sender) {
+            revert PositionOwnerMismatch();
+        }
+        positions[policyId] = RegisteredPosition(msg.sender, tokenId, policyId, true);
+        hasRegisteredPosition = true;
+        emit PositionRegistered(policyId, tokenId, msg.sender);
+        _refundTokenBalances(policyId, key, msg.sender);
+    }
+
+    function _validateMint(
+        uint256 policyId,
+        PoolKey memory key,
+        int24 tickLower,
+        int24 tickUpper,
+        uint128 liquidity
+    ) private view returns (PolicyRegistry.Policy memory policy, bytes32 poolId) {
+        policy = registry.getPolicy(policyId);
+        if (policy.provider != msg.sender) revert NotPolicyProvider();
+        if (positions[policyId].exists || hasRegisteredPosition) revert AlreadyRegistered();
+        if (!registry.isPolicyActive(policyId)) revert PolicyInactive();
+        if (address(key.hooks) != address(hook)) revert PositionPolicyMismatch();
+        poolId = PoolId.unwrap(key.toId());
+        if (poolId != policy.poolId) revert PositionPolicyMismatch();
+        if (!registry.isTickRangeAllowed(policyId, tickLower, tickUpper)) {
+            revert PositionPolicyMismatch();
+        }
+        if (liquidity == 0) revert InvalidLiquidityDelta();
+        if (liquidity > policy.maxLiquidityPerPosition) revert LiquidityLimitExceeded();
+    }
+
+    function _fundForMint(PoolKey memory key, uint128 amount0Max, uint128 amount1Max) private {
+        address token0 = Currency.unwrap(key.currency0);
+        address token1 = Currency.unwrap(key.currency1);
+        if (token0 == address(0) || token1 == address(0)) revert NativeCurrencyUnsupported();
+        _pullExact(token0, msg.sender, amount0Max);
+        _pullExact(token1, msg.sender, amount1Max);
+        address permit2 = IPositionManagerPermit2(address(positionManager)).permit2();
+        if (permit2 == address(0)) revert ZeroAddress();
+        uint256 balance0 = IERC20VPCL(token0).balanceOf(address(this));
+        uint256 balance1 = IERC20VPCL(token1).balanceOf(address(this));
+        if (balance0 > type(uint160).max || balance1 > type(uint160).max) {
+            revert TokenAmountTooLarge();
+        }
+        _safeApprove(token0, permit2, 0);
+        _safeApprove(token1, permit2, 0);
+        _safeApprove(token0, permit2, balance0);
+        _safeApprove(token1, permit2, balance1);
+        uint48 expiration = uint48(block.timestamp + 1 days);
+        IPermit2Approval(permit2)
+            .approve(token0, address(positionManager), uint160(balance0), expiration);
+        IPermit2Approval(permit2)
+            .approve(token1, address(positionManager), uint160(balance1), expiration);
+    }
+
+    function _runMint(
+        PoolKey memory key,
+        int24 tickLower,
+        int24 tickUpper,
+        uint128 liquidity,
+        uint128 amount0Max,
+        uint128 amount1Max,
+        uint256 deadline
+    ) private {
+        bytes memory actions = abi.encodePacked(
+            uint8(Actions.MINT_POSITION), uint8(Actions.SETTLE_PAIR)
+        );
+        bytes[] memory params = new bytes[](2);
+        params[0] = abi.encode(
+            key,
+            tickLower,
+            tickUpper,
+            uint256(liquidity),
+            amount0Max,
+            amount1Max,
+            msg.sender,
+            bytes("")
+        );
+        params[1] = abi.encode(key.currency0, key.currency1);
+        positionManager.modifyLiquidities(abi.encode(actions, params), deadline);
+    }
 }
