@@ -66,15 +66,17 @@ or exceed the cap; the transaction reverts with the policy error.
 
 ## Deployed instance
 
-Filled in after the testnet deployment:
+Unichain Sepolia (chain id 1301), deployed with `script/Deploy.s.sol`:
 
-| Item | Value |
+| Item | Address |
 |---|---|
-| Network | |
-| PolicyRegistry | |
-| VPCLManager | |
-| VPCLHook | |
-| Token0 / Token1 | |
-| Policy id | |
-| Position token id | |
-| Deployment transactions | |
+| PolicyRegistry | `0xDC7E158314576C741DF3bE13a46a3FBE0549C5Bd` |
+| VPCLManager | `0x6b662ab1C68Bed5349F55d085D00E283da096cEE` |
+| VPCLHook (address bits end in `0x0A00`) | `0xf2350cf79aA2827b6E35188E66D1615C256D4A00` |
+| DemoToken (token0) | `0x20eB66Dbd3c90ba919a19Cfa2977E10A8d3bb6E3` |
+| DemoToken (token1) | `0x8B8696772B678f71EbFa8993233d5A6489b40a83` |
+| Provider / owner | `0x0ecF69414a3D0C90A14829D9d9191938169e0FD1` |
+| Curator | `0x48eb8f460efc6724DB0DBb76CFe547caecD32157` |
+| Policy id / position token id | 1 / 8148 |
+
+Explorer (Uniscan): https://sepolia.uniscan.xyz/address/0xf2350cf79aA2827b6E35188E66D1615C256D4A00
