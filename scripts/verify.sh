@@ -10,8 +10,8 @@ if [[ ! -d lib/v4-core/src ]] || [[ ! -d lib/v4-periphery/src ]]; then
   cat >&2 <<'MSG'
 ERROR: Required pinned Uniswap dependencies are missing.
 From the repository root, run:
-  forge install Uniswap/v4-core@59d3ecf53afa9264a16bba0e38f4c5d2231f80bc --no-commit
-  forge install Uniswap/v4-periphery@3779387e5d296f39df543d23524b050f89a62917 --no-commit
+  forge install Uniswap/v4-core@59d3ecf53afa9264a16bba0e38f4c5d2231f80bc
+  forge install Uniswap/v4-periphery@3779387e5d296f39df543d23524b050f89a62917
 Then rerun: ./scripts/verify.sh
 MSG
   exit 2
