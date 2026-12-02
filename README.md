@@ -96,8 +96,8 @@ foundryup
 cd ~/vpcl
 git init
 mkdir -p lib
-forge install Uniswap/v4-core@59d3ecf53afa9264a16bba0e38f4c5d2231f80bc --no-commit
-forge install Uniswap/v4-periphery@3779387e5d296f39df543d23524b050f89a62917 --no-commit
+forge install Uniswap/v4-core@59d3ecf53afa9264a16bba0e38f4c5d2231f80bc
+forge install Uniswap/v4-periphery@3779387e5d296f39df543d23524b050f89a62917
 
 forge build
 forge test -vvv
