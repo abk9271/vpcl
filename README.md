@@ -1,123 +1,115 @@
 # VPCL: Verifiable Policy-Controlled Liquidity
 
-**Status: implementation sprint / integration unverified / not production-ready.**
+VPCL is a Uniswap v4 hook project exploring how liquidity providers can allow another party to manage their liquidity positions without giving up ownership of those positions.
 
-VPCL explores provider-defined, onchain mandates for a curator managing a Uniswap v4 PositionManager NFT. The provider retains NFT ownership. The curator receives no NFT approval; a restricted VPCLManager receives token-specific approval and exposes only typed liquidity operations.
+The idea is simple: a liquidity provider should be able to choose who manages their position and define exactly what that person or automated agent is allowed to do.
 
-## Current MVP boundary
+## Why I Am Building This
 
-- One registered position NFT for the entire manager deployment. This is a global singleton restriction, not one position per policy.
-- One provider and one curator per policy.
-- One approved Uniswap v4 pool.
-- One fixed tick range represented by the registered NFT.
-- Curator can increase/decrease liquidity within that fixed range.
-- Provider first approves the manager to pull ERC20s, then funds increases through ERC20 transferFrom; manager settles through its own Permit2 allowance.
-- Current NFT owner can fully exit through a manager-only route, including after policy expiry/revocation. Exit proceeds are sent to the current NFT owner and the policy is revoked.
-- Native currency, fee-on-transfer tokens, rebasing tokens, multi-position/range migration, mint/burn and arbitrary calls are excluded.
+Liquidity providers may want someone with more experience, or an automated strategy, to manage their positions.
 
-**Important scope correction:** this sprint implements liquidity adjustment for one existing NFT. It does not yet migrate liquidity to a different tick range. A true range rebalance requires a multi-callback old-position decrease/new-position mint flow and new NFT tracking. Do not describe fixed-range adjustment as full active range rebalancing.
+However, delegating that responsibility can introduce risks. Transferring custody or granting broad NFT approval can give another party more control than the provider intended.
 
-## Contracts
+I wanted to explore whether this could be handled differently using Uniswap v4 hooks and onchain permissions.
 
-- `PolicyRegistry.sol`: provider-created policy, expiry, revocation, tick envelope, liquidity cap and operation quota/nonce.
-- `VPCLManager.sol`: verifies the registered NFT, authenticates curator/provider, performs fixed PositionManager actions, funds ERC20 settlement, enforces a one-position MVP and provides owner exit.
-- `VPCLHook.sol`: implements the pinned real `IHooks` interface. It validates the actual callback sender, pool ID, ticks, NFT salt, owner and exact signed liquidity delta. It checks live liquidity against the policy cap and requires the context to be consumed before manager cleanup.
-- `src/interfaces/`: manager-hook and registry ABI boundaries.
-- `test/`: registry unit tests. Manager/hook/PositionManager integration tests remain to be added.
-- `docs/`: architecture, contract teaching guide, threat model, roadmap, glossary and references.
+## How VPCL Works
 
-## Execution flow
+A provider creates a policy that defines:
 
-```mermaid
-sequenceDiagram
-    participant C as Curator
-    participant M as VPCLManager
-    participant R as PolicyRegistry
-    participant H as VPCLHook
-    participant PM as PositionManager
-    participant P as PoolManager
-    C->>M: executeLiquidityChange(policyId, delta, limits, deadline)
-    M->>R: read policy and active status
-    M->>PM: verify owner, NFT approval, pool, ticks, liquidity
-    M->>H: beginExecution(exact expected operation)
-    M->>PM: modifyLiquidities(fixed actions)
-    PM->>P: modifyLiquidity
-    P->>H: beforeAddLiquidity / beforeRemoveLiquidity
-    H->>PM: verify ownerOf and live position liquidity
-    H->>R: recheck policy and tick envelope
-    H-->>P: accept exact operation and mark context consumed
-    PM-->>M: return after settlement
-    M->>R: consume operation and increment nonce
-    M->>H: endExecution()
-    M-->>C: success
-```
+- The authorised curator.
+- The pool and permitted tick range.
+- The maximum liquidity allowed.
+- The number of operations permitted.
+- The policy expiry and revocation conditions.
 
-## Security assumptions and limitations
+The curator can then perform permitted liquidity changes through the VPCL Manager.
 
-1. The manager is a privileged contract because it is approved for the provider's NFT. It is deliberately non-upgradeable and has no arbitrary call, delegatecall, NFT transfer, mint or burn method.
-2. The provider must approve the manager for the specific token ID before registration. Do not use `setApprovalForAll`.
-3. Owner exit is independent of curator cooperation, but it is still manager-mediated and requires the current NFT owner to approve the manager for that token ID. If approval was revoked, the owner must reapprove before using `ownerExit`.
-4. The hook can identify the PositionManager callback sender, not the original EOA curator. The manager authenticates the curator before opening the context.
-5. The hook uses the manager's storage context, not hookData, as the operation authorization source.
-6. Token settlement is ERC20-only. Only standard, non-rebasing, non-fee-on-transfer tokens should be used until token compatibility is explicitly tested.
-7. The hook must be deployed at an address with exactly the `beforeAddLiquidity` and `beforeRemoveLiquidity` permission bits. Constructor validation now reverts if the address bits do not match. A CREATE2 miner/deployment script is still required.
-8. The implementation has not been compiled or integration-tested in this environment. Treat all new manager execution code as **UNVERIFIED** until WSL Foundry tests pass.
+The hook checks that each liquidity operation matches an execution context authorised by the manager. If the operation does not satisfy the policy, it is rejected.
 
-## Dependency pins
+The provider retains ownership of the position NFT.
 
-- `Uniswap/v4-core`: `59d3ecf53afa9264a16bba0e38f4c5d2231f80bc`
-- `Uniswap/v4-periphery`: `3779387e5d296f39df543d23524b050f89a62917`
+## Main Contracts
 
-Do not update these revisions during the implementation sprint without rechecking every interface and action decoder.
+### `PolicyRegistry.sol`
 
-## Deployment wiring order
+Stores the policies and tracks their status, operation count and nonce. It checks whether a policy is still valid.
 
-1. Deploy `PolicyRegistry()`.
-2. Deploy `VPCLManager(registry, positionManagerAddress)`.
-3. Call `PolicyRegistry.setManager(managerAddress)` once.
-4. Mine a CREATE2 salt for hook flags `0x0A00` (before-add `0x0800` plus before-remove `0x0200`), then deploy `VPCLHook(poolManager, registry, manager, positionManager)`.
-5. Call `VPCLManager.setHook(hookAddress)` once.
-6. Create the pool using the mined hook address in its `PoolKey`.
-7. Provider approves only the selected token ID to VPCLManager, then calls `registerPosition`. For increases, provider separately approves the pool ERC20 tokens to VPCLManager before calling `fundPosition`.
+### `VPCLManager.sol`
 
-This is the wiring sequence, not a tested deployment script. Do not deploy to mainnet or use real funds.
+Coordinates position registration, funding and authorised liquidity operations. It also provides the exit and refund functions.
 
-## WSL installation and test commands
+### `VPCLHook.sol`
 
-```bash
-sudo apt update
-sudo apt install -y build-essential curl git unzip
+Checks liquidity callbacks before allowing liquidity changes. It verifies the execution context created by the manager.
 
-# Install Foundry if needed
-curl -L https://foundry.paradigm.xyz | bash
-source ~/.bashrc
-foundryup
+### `HookMiner.sol`
 
-cd ~/vpcl
-git init
-mkdir -p lib
-forge install Uniswap/v4-core@59d3ecf53afa9264a16bba0e38f4c5d2231f80bc
-forge install Uniswap/v4-periphery@3779387e5d296f39df543d23524b050f89a62917
+Used to find a CREATE2 salt that produces a hook address with the required permission bits.
 
-forge build
-forge test -vvv
-```
+## Current Implementation
 
-If `forge build` fails, stop and capture the complete compiler output. Do not change Solidity versions, imports or dependency revisions randomly.
+The current implementation supports:
 
-## Current verification status
+- Policy creation and revocation.
+- Curator-restricted liquidity increases and decreases.
+- Tick-range and liquidity limits.
+- Operation limits and policy expiry.
+- Position ownership remaining with the provider.
+- Position exit by the current NFT owner through the manager.
+- Refund of unused funds.
 
-- ZIP structure/integrity: verified when packaged.
-- Pinned IHooks callback signatures and PositionManager action definitions: source-inspected against the pinned revisions.
-- Solidity compilation: NOT RUN in the preparation environment. `via_ir = true` is enabled to address the previously observed stack-too-deep compiler failure; it still must be verified locally.
-- Foundry tests: NOT RUN.
-- Real PoolManager/PositionManager integration: NOT RUN.
-- Fuzz/invariant tests: NOT IMPLEMENTED.
-- CREATE2 deployment script: NOT IMPLEMENTED.
-- Security audit by an independent auditor: NOT PERFORMED.
+The current MVP supports one registered position per manager deployment and one fixed tick range.
 
-No deployment, coverage, test-pass or gas claims are made.
+## Testing
 
-## Verification and handoff
+The project has two main test files:
 
-Run `./scripts/verify.sh` after installing the exact dependency revisions above. The current patch and remaining verification gates are documented in `docs/SUBMISSION_READINESS.md`. For Claude Code or Codex continuation, use `docs/CLAUDE_CODE_HANDOFF.md`.
+- `PolicyRegistry.t.sol`: Unit tests for policy creation, validation, expiry, revocation and operation limits.
+- `VPCLIntegration.t.sol`: Integration tests covering the manager, hook and Uniswap v4 infrastructure.
+
+The latest test run on my development environment reported:
+
+- **21 passing PolicyRegistry tests.**
+- **41 passing integration tests.**
+- **62 passing tests in total.**
+
+The integration tests use Uniswap v4's PoolManager, PositionManager and Permit2 test infrastructure. They also include fuzz tests for several policy constraints.
+
+Passing tests do not guarantee that a smart contract is secure. The project has not undergone an independent security audit.
+
+## Current Limitations
+
+This is an MVP, not a production-ready liquidity-management system.
+
+Current limitations include:
+
+- One registered position per manager deployment.
+- One fixed tick range per policy.
+- ERC20 pairs only. Native ETH is not supported.
+- The current NFT owner must approve the manager for that specific NFT before exiting.
+- No public testnet deployment yet.
+- No frontend yet.
+- No independent security audit.
+
+## Development Status
+
+The smart contracts and initial test suite are implemented. My next priorities are further security review, testnet deployment and a simple interface for providers and curators.
+
+## Dependencies
+
+The project uses:
+
+- Uniswap v4-core
+- Uniswap v4-periphery
+- Permit2
+- Foundry and forge-std
+
+The Uniswap dependencies are pinned to specific commits in the repository.
+
+## Credits and Development Tools
+
+AI assistants, including ChatGPT and Claude, were used as development and review aids. The implementation and test results are being checked in the development environment.
+
+## License
+
+MIT
